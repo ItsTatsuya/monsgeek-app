@@ -13,6 +13,12 @@ use std::thread::sleep;
 use std::time::Duration;
 
 pub const VENDOR_ID: u16 = 0x3151;
+/// Supported USB Vendor IDs (MonsGeek / Akko / RongYuan 0x3151 and newer Akko/MonsGeek 0x38EE).
+pub const VENDOR_IDS: [u16; 2] = [VENDOR_ID, 0x38EE];
+
+pub fn is_supported_vid(vid: u16) -> bool {
+    VENDOR_IDS.contains(&vid)
+}
 pub const CONFIG_USAGE_PAGE: u16 = 0xffff;
 pub const CONFIG_USAGE: u16 = 0x02;
 /// The collection that carries notifications and the travel stream.
@@ -32,6 +38,8 @@ pub mod cmd {
     pub const SET_MACRO: u8 = 0x0b;
     pub const SET_USERPIC: u8 = 0x0c;
     pub const SET_FN: u8 = 0x10;
+    pub const SET_SLEEPTIME: u8 = 0x11;
+    pub const SET_AUTOOSEN: u8 = 0x17;
     pub const SET_MAGNETISM_REPORT: u8 = 0x1b;
     pub const SET_CALIBRATE_REST: u8 = 0x1c;
     pub const SET_CALIBRATE_BOTTOM: u8 = 0x1e;
@@ -46,6 +54,8 @@ pub mod cmd {
     pub const GET_USERPIC: u8 = 0x8c;
     pub const GET_USB_VERSION: u8 = 0x8f;
     pub const GET_FN: u8 = 0x90;
+    pub const GET_SLEEPTIME: u8 = 0x91;
+    pub const GET_AUTOOSEN: u8 = 0x97;
     pub const GET_MULTI_MAGNETISM: u8 = 0xe5;
     pub const GET_FEATURE_LIST: u8 = 0xe6;
 }
@@ -164,6 +174,16 @@ pub struct KbOptions {
     /// 0..=125 in steps of 25.
     pub rt_stability: u8,
     pub wasd_swap: bool,
+}
+
+/// Wireless sleep timeouts in seconds (0 = never sleep).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SleepTimes {
+    pub bt_idle: u16,
+    pub rf_idle: u16,
+    pub bt_deep: u16,
+    pub rf_deep: u16,
 }
 
 pub type KeyAction = [u8; 4];
@@ -349,6 +369,45 @@ impl KeyboardClient {
             o.wasd_swap as u8,
         ];
         self.write(&[f], Checksum::Bit7, SETTLE)
+    }
+
+    pub fn get_sleep_times(&mut self) -> Result<SleepTimes> {
+        let r = self.query(&[cmd::GET_SLEEPTIME])?;
+        if r.len() < 16 || r[0] != cmd::GET_SLEEPTIME {
+            bail!("Wireless sleep timeouts not supported");
+        }
+        Ok(SleepTimes {
+            bt_idle: u16::from_le_bytes([r[8], r[9]]),
+            rf_idle: u16::from_le_bytes([r[10], r[11]]),
+            bt_deep: u16::from_le_bytes([r[12], r[13]]),
+            rf_deep: u16::from_le_bytes([r[14], r[15]]),
+        })
+    }
+
+    pub fn set_sleep_times(&mut self, s: &SleepTimes) -> Result<()> {
+        let mut f = vec![0u8; 16];
+        f[0] = cmd::SET_SLEEPTIME;
+        f[8..10].copy_from_slice(&s.bt_idle.to_le_bytes());
+        f[10..12].copy_from_slice(&s.rf_idle.to_le_bytes());
+        f[12..14].copy_from_slice(&s.bt_deep.to_le_bytes());
+        f[14..16].copy_from_slice(&s.rf_deep.to_le_bytes());
+        self.write(&[f], Checksum::Bit7, SETTLE)
+    }
+
+    pub fn get_auto_os(&mut self) -> Result<bool> {
+        let r = self.query(&[cmd::GET_AUTOOSEN])?;
+        if r.len() < 2 || r[0] != cmd::GET_AUTOOSEN || r[1] > 1 {
+            bail!("OS auto-detect not supported");
+        }
+        Ok(r[1] != 0)
+    }
+
+    pub fn set_auto_os(&mut self, enabled: bool) -> Result<()> {
+        self.write(
+            &[vec![cmd::SET_AUTOOSEN, enabled as u8]],
+            Checksum::Bit7,
+            SETTLE,
+        )
     }
 
     pub fn factory_reset(&mut self) -> Result<()> {
@@ -1056,5 +1115,29 @@ mod tests {
         assert!(kb.apply_key_settings(&initial, &changed).is_err());
         kb.apply_key_settings(&initial, &initial).unwrap();
         assert_eq!(kb.get_key_settings().unwrap(), initial);
+    }
+
+    #[test]
+    fn sleep_times_auto_os_and_dual_vid() {
+        assert!(is_supported_vid(0x3151));
+        assert!(is_supported_vid(0x38EE));
+        assert!(!is_supported_vid(0x1234));
+
+        let def = crate::devices::find(2679).unwrap();
+        let mut kb = KeyboardClient::new(Box::new(MockTransport::new(def)));
+        let init_sleep = kb.get_sleep_times().unwrap();
+        assert_eq!(init_sleep.rf_idle, 120);
+        let updated = SleepTimes {
+            bt_idle: 300,
+            rf_idle: 0,
+            bt_deep: 1800,
+            rf_deep: 900,
+        };
+        kb.set_sleep_times(&updated).unwrap();
+        assert_eq!(kb.get_sleep_times().unwrap(), updated);
+
+        assert!(!kb.get_auto_os().unwrap());
+        kb.set_auto_os(true).unwrap();
+        assert!(kb.get_auto_os().unwrap());
     }
 }

@@ -21,6 +21,28 @@ pub struct PollEstimate {
     pub evidence: usize,
     /// Count of short gaps per 62.5 µs bin, from 0 to 2 ms.
     pub histogram: Vec<u32>,
+    /// Fastest observed inter-report gap in µs.
+    pub min_us: Option<f64>,
+    /// Median inter-report gap around the detected interval (or across all <20 ms gaps) in µs.
+    pub median_us: Option<f64>,
+    /// 95th percentile inter-report gap within the burst cluster in µs.
+    pub p95_us: Option<f64>,
+    /// 99th percentile inter-report gap within the burst cluster in µs.
+    pub p99_us: Option<f64>,
+    /// Maximum inter-report gap within the burst cluster in µs.
+    pub max_us: Option<f64>,
+    /// RMS timing jitter around the median interval in µs.
+    pub jitter_us: Option<f64>,
+    /// Percentage of raw key changes batched into the same USB report.
+    pub same_report_pct: f64,
+}
+
+fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted.get(idx).copied()
 }
 
 pub fn estimate(times: &[f64]) -> PollEstimate {
@@ -46,6 +68,7 @@ pub fn estimate(times: &[f64]) -> PollEstimate {
     }
     let mut hz = None;
     let mut measured_hz = None;
+    let mut cluster: Vec<f64> = Vec::new();
     for &rate in &REPORT_RATES {
         let period = 1e6 / rate as f64;
         let too_close = gaps.iter().filter(|&&g| g < period * 0.8).count();
@@ -58,9 +81,38 @@ pub fn estimate(times: &[f64]) -> PollEstimate {
             near.sort_by(f64::total_cmp);
             hz = Some(rate);
             measured_hz = Some((1e6 / near[near.len() / 2]).round() as u32);
+            cluster = near;
             break;
         }
     }
+    let stats_src: Vec<f64> = if !cluster.is_empty() {
+        cluster
+    } else {
+        let mut all = gaps.clone();
+        all.sort_by(f64::total_cmp);
+        all
+    };
+    let min_us = stats_src.first().copied();
+    let median_us = percentile(&stats_src, 0.50);
+    let p95_us = percentile(&stats_src, 0.95);
+    let p99_us = percentile(&stats_src, 0.99);
+    let max_us = stats_src.last().copied();
+    let jitter_us = median_us.map(|med| {
+        let mse = stats_src
+            .iter()
+            .map(|&g| {
+                let d = g - med;
+                d * d
+            })
+            .sum::<f64>()
+            / stats_src.len().max(1) as f64;
+        mse.sqrt()
+    });
+    let same_report_pct = if sorted.is_empty() {
+        0.0
+    } else {
+        100.0 * (sorted.len().saturating_sub(reports.len())) as f64 / sorted.len() as f64
+    };
     PollEstimate {
         hz,
         measured_hz,
@@ -68,6 +120,13 @@ pub fn estimate(times: &[f64]) -> PollEstimate {
         reports: reports.len(),
         evidence: gaps.len(),
         histogram,
+        min_us,
+        median_us,
+        p95_us,
+        p99_us,
+        max_us,
+        jitter_us,
+        same_report_pct,
     }
 }
 
@@ -95,7 +154,14 @@ mod tests {
         assert_eq!(e.hz, Some(1000));
         assert_eq!(e.measured_hz, Some(1000));
         assert_eq!(e.reports, 40);
-        assert_eq!(estimate(&bursts(125.0)).hz, Some(8000));
+        assert_eq!(e.min_us, Some(1000.0));
+        assert_eq!(e.median_us, Some(1000.0));
+        assert_eq!(e.jitter_us, Some(0.0));
+        assert!((e.same_report_pct - 50.0).abs() < 0.01);
+        let e8 = estimate(&bursts(125.0));
+        assert_eq!(e8.hz, Some(8000));
+        assert_eq!(e8.median_us, Some(125.0));
+        assert_eq!(e8.p99_us, Some(125.0));
         assert_eq!(estimate(&[1.0, 5.0]).hz, None);
     }
 }

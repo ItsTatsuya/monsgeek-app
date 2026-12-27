@@ -1,8 +1,8 @@
 //! Real keyboards over hidapi: the config collection (feature reports) and the notify collection (travel stream).
 
 use super::{
-    parse_travel_report, parse_vendor_report, Transport, VendorEvent, CONFIG_USAGE, CONFIG_USAGE_PAGE, NOTIFY_USAGE, REPORT_SIZE,
-    VENDOR_ID,
+    is_supported_vid, parse_travel_report, parse_vendor_report, Transport, VendorEvent,
+    CONFIG_USAGE, CONFIG_USAGE_PAGE, NOTIFY_USAGE, REPORT_SIZE,
 };
 use anyhow::{anyhow, Context, Result};
 use hidapi::{HidApi, HidDevice};
@@ -23,17 +23,17 @@ pub fn keyboard_present(api: &mut HidApi) -> bool {
     }
     let found = api
         .device_list()
-        .any(|d| d.vendor_id() == VENDOR_ID && d.usage_page() == CONFIG_USAGE_PAGE && d.usage() == CONFIG_USAGE);
+        .any(|d| is_supported_vid(d.vendor_id()) && d.usage_page() == CONFIG_USAGE_PAGE && d.usage() == CONFIG_USAGE);
     found
 }
 
 impl HidTransport {
-    /// Open the first MonsGeek/Akko config collection (VID 0x3151, usage page 0xFFFF, usage 2).
+    /// Open the first MonsGeek/Akko config collection (VID 0x3151 / 0x38EE, usage page 0xFFFF, usage 2).
     pub fn open(api: &HidApi) -> Result<Self> {
         let info = api
             .device_list()
             .find(|d| {
-                d.vendor_id() == VENDOR_ID
+                is_supported_vid(d.vendor_id())
                     && d.usage_page() == CONFIG_USAGE_PAGE
                     && d.usage() == CONFIG_USAGE
             })
@@ -108,7 +108,7 @@ impl TravelStream {
         let info = api
             .device_list()
             .find(|d| {
-                d.vendor_id() == VENDOR_ID
+                is_supported_vid(d.vendor_id())
                     && d.usage_page() == CONFIG_USAGE_PAGE
                     && d.usage() == NOTIFY_USAGE
             })
