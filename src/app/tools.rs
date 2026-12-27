@@ -442,10 +442,14 @@ impl AppView {
         self.tools.poll_ready = false;
         self.tools.poll_gen += 1;
         let gen = self.tools.poll_gen;
-        // Only the MonsGeek keyboard (VID 0x3151); the demo has none, so it listens to every keyboard.
-        let filter = (!self.demo).then_some("VID_3151");
+        // Only supported MonsGeek/Akko keyboards (VID 0x3151 & 0x38EE); demo listens to every keyboard.
+        let filters: &[&str] = if self.demo {
+            &[]
+        } else {
+            &["VID_3151", "VID_38EE"]
+        };
         let (tx, rx) = async_channel::unbounded();
-        self.tools.capture = Some(RawCapture::start(filter, tx));
+        self.tools.capture = Some(RawCapture::start(filters, tx));
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 // Take everything already queued so a burst costs one redraw.

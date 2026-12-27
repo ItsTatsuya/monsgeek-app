@@ -495,6 +495,27 @@ impl AppView {
                             "Measured interval:",
                             est.measured_hz.map_or("—".into(), |m| format!("{:.0} µs (≈{m} Hz)", 1e6 / m as f64)),
                         ))
+                        .child(line(
+                            "Min / Median:",
+                            match (est.min_us, est.median_us) {
+                                (Some(lo), Some(med)) => format!("{lo:.1} µs / {med:.1} µs"),
+                                _ => "—".into(),
+                            },
+                        ))
+                        .child(line(
+                            "P95 / P99 / Max:",
+                            match (est.p95_us, est.p99_us, est.max_us) {
+                                (Some(p95), Some(p99), Some(hi)) => format!("{p95:.1} / {p99:.1} / {hi:.1} µs"),
+                                _ => "—".into(),
+                            },
+                        ))
+                        .child(line(
+                            "Jitter (RMS) · Batching:",
+                            match est.jitter_us {
+                                Some(j) => format!("±{j:.1} µs · {:.0}% same-report", est.same_report_pct),
+                                None => "—".into(),
+                            },
+                        ))
                         .child(
                             div()
                                 .flex()

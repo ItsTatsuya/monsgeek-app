@@ -19,7 +19,7 @@ use crate::protocol::worker::KeyboardWorker;
 use crate::protocol::macros::Macro;
 use crate::protocol::{
     fn_system, ColorModes, DeviceInfo, KbOptions, KeyAction, KeyHe, KeyboardClient, Lighting,
-    VendorEvent,
+    SleepTimes, VendorEvent,
 };
 use crate::theme::Theme;
 use anyhow::{anyhow, Result};
@@ -152,6 +152,8 @@ pub struct Device {
     pub name: String,
     pub profile: u8,
     pub options: KbOptions,
+    pub sleep_times: Option<SleepTimes>,
+    pub auto_os: Option<bool>,
     pub debounce: u8,
     /// None when the firmware fixes the polling rate.
     pub report_rate: Option<u32>,
@@ -1085,6 +1087,41 @@ impl AppView {
         );
     }
 
+    pub fn edit_sleep_times(&mut self, f: impl FnOnce(&mut SleepTimes), cx: &mut Context<Self>) {
+        if self.transitioning {
+            return;
+        }
+        let Some(s) = self.device.as_mut().and_then(|d| d.sleep_times.as_mut()) else {
+            return;
+        };
+        f(s);
+        let updated = *s;
+        self.run_reverting(
+            cx,
+            "Saving sleep timers",
+            move |kb| kb.set_sleep_times(&updated),
+            |_, _, _| {},
+            |s, cx| s.reread_settings(cx),
+        );
+    }
+
+    pub fn set_auto_os(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.transitioning {
+            return;
+        }
+        let Some(d) = self.device.as_mut() else {
+            return;
+        };
+        d.auto_os = Some(enabled);
+        self.run_reverting(
+            cx,
+            "Saving OS auto-detect",
+            move |kb| kb.set_auto_os(enabled),
+            |_, _, _| {},
+            |s, cx| s.reread_settings(cx),
+        );
+    }
+
     /// Reads options, debounce and polling rate back after a failed write, so the pages show
     /// what the keyboard really holds.
     pub(crate) fn reread_settings(&mut self, cx: &mut Context<Self>) {
@@ -1094,14 +1131,22 @@ impl AppView {
             "Reading settings",
             move |kb| {
                 let r = if rate { Some(kb.get_report_rate()?) } else { None };
-                Ok((kb.get_options()?, kb.get_debounce()?, r))
+                let sleep_times = kb.get_sleep_times().ok();
+                let auto_os = kb.get_auto_os().ok();
+                Ok((kb.get_options()?, kb.get_debounce()?, r, sleep_times, auto_os))
             },
-            |s, (o, debounce, rate), cx| {
+            |s, (o, debounce, rate, sleep_times, auto_os), cx| {
                 if let Some(d) = s.device.as_mut() {
                     d.options = o;
                     d.debounce = debounce;
                     if rate.is_some() {
                         d.report_rate = rate;
+                    }
+                    if sleep_times.is_some() {
+                        d.sleep_times = sleep_times;
+                    }
+                    if auto_os.is_some() {
+                        d.auto_os = auto_os;
                     }
                 }
                 cx.notify();
@@ -1402,6 +1447,8 @@ fn load(demo: bool) -> Result<(Device, Option<async_channel::Receiver<VendorEven
     } else {
         None
     };
+    let sleep_times = kb.get_sleep_times().ok();
+    let auto_os = kb.get_auto_os().ok();
     let defaults = def.default_actions();
     let layout = devices::build_layout(&defaults);
     let name = if demo {
@@ -1422,6 +1469,8 @@ fn load(demo: bool) -> Result<(Device, Option<async_channel::Receiver<VendorEven
         notify_error,
         profile: 0,
         options: fresh.options,
+        sleep_times,
+        auto_os,
         debounce: 0,
         report_rate,
         macros: HashMap::new(),

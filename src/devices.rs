@@ -322,6 +322,20 @@ pub fn build_layout(base: &[KeyAction]) -> Layout {
     }
 }
 
+/// Human-readable label for an active non-layout matrix slot (rotary knob turns, knob press,
+/// alternate knob brightness controls, or other firmware controls), matched by default action
+/// bytes so it stays accurate across all MonsGeek / Akko board matrices.
+pub fn extra_slot_label(slot: usize, action: &KeyAction) -> String {
+    match *action {
+        [3, 0, 0xEA, 0] => "Knob Vol-".to_string(),
+        [3, 0, 0xE9, 0] => "Knob Vol+".to_string(),
+        [10, 14, 0, 0] => "Knob Press".to_string(),
+        [13, 2, 2, 0] => "Knob Alt (Bright-)".to_string(),
+        [13, 2, 1, 0] => "Knob Alt (Bright+)".to_string(),
+        _ => format!("Extra #{slot} ({})", crate::keycodes::action_label(action)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +367,54 @@ mod tests {
         assert_eq!(d.fn_layer_count(), 2);
         let c = d.color_modes.unwrap();
         assert_eq!((c.rainbow, c.fixed), (7, 8));
+    }
+
+    #[test]
+    fn extra_slot_labels_match_by_action_across_all_boards() {
+        use std::collections::HashSet;
+
+        assert_eq!(extra_slot_label(90, &[3, 0, 0xEA, 0]), "Knob Vol-");
+        assert_eq!(extra_slot_label(90, &[3, 0, 0xE9, 0]), "Knob Vol+");
+        assert_eq!(extra_slot_label(92, &[10, 14, 0, 0]), "Knob Press");
+        assert_eq!(extra_slot_label(96, &[13, 2, 2, 0]), "Knob Alt (Bright-)");
+        assert_eq!(extra_slot_label(97, &[13, 2, 1, 0]), "Knob Alt (Bright+)");
+
+        let m1 = find(2679).expect("M1 V5 TMR 2679 present");
+        let defaults = m1.default_actions();
+        let layout_idx: HashSet<usize> = build_layout(&defaults)
+            .keys
+            .into_iter()
+            .map(|k| k.index)
+            .collect();
+        let extras: Vec<(usize, String)> = defaults
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| a.iter().any(|&v| v != 0) && !layout_idx.contains(i))
+            .map(|(i, a)| (i, extra_slot_label(i, a)))
+            .collect();
+        assert_eq!(
+            extras,
+            vec![
+                (90, "Knob Vol-".to_string()),
+                (91, "Knob Vol+".to_string()),
+                (92, "Knob Press".to_string()),
+                (96, "Knob Alt (Bright-)".to_string()),
+                (97, "Knob Alt (Bright+)".to_string()),
+            ]
+        );
+
+        for dev in all() {
+            let dfl = dev.default_actions();
+            let lidx: HashSet<usize> = build_layout(&dfl)
+                .keys
+                .into_iter()
+                .map(|k| k.index)
+                .collect();
+            for (i, a) in dfl.iter().enumerate() {
+                if a.iter().any(|&v| v != 0) && !lidx.contains(&i) {
+                    assert!(!extra_slot_label(i, a).is_empty());
+                }
+            }
+        }
     }
 }

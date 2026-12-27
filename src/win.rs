@@ -196,7 +196,7 @@ pub enum RawEvent {
 
 struct RawSink {
     sender: async_channel::Sender<RawEvent>,
-    filter: Option<String>,
+    filters: Vec<String>,
     us_per_tick: f64,
     names: Vec<(isize, bool)>,
 }
@@ -205,12 +205,13 @@ thread_local! {
     static RAW: RefCell<Option<RawSink>> = const { RefCell::new(None) };
 }
 
-unsafe fn device_matches(device: windows_sys::Win32::Foundation::HANDLE, filter: &str) -> bool {
+unsafe fn device_matches(device: windows_sys::Win32::Foundation::HANDLE, filters: &[String]) -> bool {
     let mut size = 512u32;
     let mut buf = [0u16; 512];
     GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, buf.as_mut_ptr().cast(), &mut size);
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len]).to_uppercase().contains(filter)
+    let name = String::from_utf16_lossy(&buf[..len]).to_uppercase();
+    filters.iter().any(|f| name.contains(f))
 }
 
 unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -227,14 +228,14 @@ unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 RAW.with(|r| {
                     if let Some(sink) = r.borrow_mut().as_mut() {
                         let key = header.hDevice as isize;
-                        let ok = match (&sink.filter, sink.names.iter().find(|(d, _)| *d == key)) {
-                            (None, _) => true,
-                            (Some(_), Some(&(_, ok))) => ok,
-                            (Some(f), None) => {
-                                let ok = device_matches(header.hDevice, f);
-                                sink.names.push((key, ok));
-                                ok
-                            }
+                        let ok = if sink.filters.is_empty() {
+                            true
+                        } else if let Some(&(_, ok)) = sink.names.iter().find(|(d, _)| *d == key) {
+                            ok
+                        } else {
+                            let ok = device_matches(header.hDevice, &sink.filters);
+                            sink.names.push((key, ok));
+                            ok
                         };
                         if ok {
                             let _ = sink.sender.try_send(RawEvent::Key(ticks as f64 * sink.us_per_tick));
@@ -247,15 +248,15 @@ unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Key-change timestamps from Raw Input, for the keyboards whose device path contains
-/// `filter` (all keyboards when None). Runs on its own thread until dropped.
+/// Key-change timestamps from Raw Input, for the keyboards whose device path contains any of
+/// `filters` (all keyboards when empty). Runs on its own thread until dropped.
 pub struct RawCapture {
     _thread: MessageThread,
 }
 
 impl RawCapture {
-    pub fn start(filter: Option<&str>, sender: async_channel::Sender<RawEvent>) -> Self {
-        let filter = filter.map(|f| f.to_uppercase());
+    pub fn start(filters: &[&str], sender: async_channel::Sender<RawEvent>) -> Self {
+        let filters: Vec<String> = filters.iter().map(|f| f.to_uppercase()).collect();
         let thread = MessageThread::spawn(move || unsafe {
             let mut freq = 0i64;
             QueryPerformanceFrequency(&mut freq);
@@ -276,7 +277,7 @@ impl RawCapture {
             RAW.with(|r| {
                 *r.borrow_mut() = Some(RawSink {
                     sender,
-                    filter,
+                    filters,
                     us_per_tick: 1e6 / freq.max(1) as f64,
                     names: Vec::new(),
                 })
@@ -514,7 +515,7 @@ mod tests {
     #[test]
     fn raw_capture_starts_and_stops() {
         let (tx, rx) = async_channel::unbounded();
-        let capture = RawCapture::start(Some("VID_3151"), tx);
+        let capture = RawCapture::start(&["VID_3151", "VID_38EE"], tx);
         let first = rx.recv_blocking().unwrap();
         assert!(matches!(first, RawEvent::Ready));
         drop(capture);

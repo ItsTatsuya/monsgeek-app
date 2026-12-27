@@ -15,7 +15,7 @@ use crate::app::{
 };
 use crate::devices::VisualKey;
 use crate::keycodes::{action_description, action_label, palette, PaletteGroup};
-use crate::protocol::{KeyAction, KeyHe};
+use crate::protocol::{KeyAction, KeyHe, SleepTimes};
 use crate::actions::*;
 use crate::theme::{u, Numeric, UI_FONT};
 use gpui::component::button::{Button, ButtonVariants as _};
@@ -1754,6 +1754,14 @@ impl AppView {
         let fn_layers = d.def.fn_layer_count();
         let (fn_layer, active_fn) = (d.fn_layer, d.options.fn_index);
         let base_names = d.defaults.clone();
+        let layout_indices: std::collections::HashSet<usize> =
+            d.layout.keys.iter().map(|k| k.index).collect();
+        let extra_slots: Vec<(usize, String)> = base_names
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| a.iter().any(|&v| v != 0) && !layout_indices.contains(i))
+            .map(|(i, a)| (i, crate::devices::extra_slot_label(i, a)))
+            .collect();
         let shortcuts: Vec<(usize, KeyAction)> = d
             .layout
             .keys
@@ -1885,11 +1893,16 @@ impl AppView {
                 } else {
                     action_label(&current)
                 };
+                let target_name = extra_slots
+                    .iter()
+                    .find(|(i, _)| *i == index)
+                    .map(|(_, l)| l.clone())
+                    .unwrap_or_else(|| action_label(&base_names[index]));
                 self.card(
                     format!(
                         "{} {} → {}",
                         if layer == 1 { "Fn +" } else { "Remap" },
-                        action_label(&base_names[index]),
+                        target_name,
                         what
                     ),
                     Some(if tab == RemapTab::Macro {
@@ -1910,6 +1923,43 @@ impl AppView {
             .flex_col()
             .gap(u(16.))
             .child(self.keyboard_card(Some(controls.into_any_element()), board))
+            .when(!extra_slots.is_empty(), |el| {
+                let pills = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(u(8.))
+                    .children(extra_slots.iter().map(|(idx, name)| {
+                        let i = *idx;
+                        let cur = map[i];
+                        let modified = cur != defaults[i];
+                        let cur_label = if layer == 1 && cur == [0, 0, 0, 0] {
+                            "Nothing".to_string()
+                        } else {
+                            action_label(&cur)
+                        };
+                        let caption = if modified {
+                            format!("{name}: {cur_label} (MOD)")
+                        } else {
+                            format!("{name}: {cur_label}")
+                        };
+                        let kind = if target == Some(i) {
+                            Btn::Primary
+                        } else {
+                            Btn::Normal
+                        };
+                        self.small_button(("extra", i), caption, kind, true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selection = vec![i];
+                                cx.notify();
+                            }))
+                    }));
+                el.child(self.card(
+                    "Rotary knob & extra controls",
+                    Some("Select a knob rotation, press, or firmware control slot to remap it or bind a macro."),
+                    None,
+                    pills,
+                ))
+            })
             .when(layer == 1 && fn_layer != active_fn, |el| {
                 el.child(div().p(u(10.)).rounded(u(8.)).border_1().border_color(t.warn.opacity(0.5)).text_color(t.warn).child(format!(
                     "You're editing Fn layer {}, but the keyboard is using Fn layer {}. Press Fn + Right Alt to switch.",
@@ -2235,6 +2285,19 @@ impl AppView {
         };
         let fw = d.info.firmware;
         let o = d.options;
+        let auto_os = d.auto_os;
+        let sleep_times = d.sleep_times;
+        let fmt_secs = |s: u16| -> String {
+            if s == 0 {
+                "Never".into()
+            } else if s < 60 {
+                format!("{s} s")
+            } else if s % 60 == 0 {
+                format!("{} min", s / 60)
+            } else {
+                format!("{}m {}s", s / 60, s % 60)
+            }
+        };
         let info_row = |label: &'static str, v: String| {
             div()
                 .flex()
@@ -2341,8 +2404,110 @@ impl AppView {
                         |this, v, _, cx| this.edit_options(|o| o.anti_mistouch = v, cx),
                         cx,
                     ),
-                )),
+                ))
+                .children(auto_os.map(|enabled| {
+                    self.setting_row(
+                        "Auto-detect OS",
+                        "Automatically switch Windows/macOS layout when connected.",
+                        self.toggle(
+                            "auto-os",
+                            enabled,
+                            false,
+                            |this, v, _, cx| this.set_auto_os(v, cx),
+                            cx,
+                        ),
+                    )
+                })),
         );
+        let wireless_sleep = sleep_times.map(|st| {
+            let idle_presets: Vec<(u16, String)> = vec![
+                (0, "Never".into()),
+                (60, "1m".into()),
+                (120, "2m".into()),
+                (300, "5m".into()),
+                (600, "10m".into()),
+                (1800, "30m".into()),
+            ];
+            let deep_presets: Vec<(u16, String)> = vec![
+                (0, "Never".into()),
+                (300, "5m".into()),
+                (480, "8m".into()),
+                (900, "15m".into()),
+                (1800, "30m".into()),
+                (3600, "60m".into()),
+            ];
+            let timer_row = |id: &'static str,
+                             title: &'static str,
+                             cur: u16,
+                             presets: Vec<(u16, String)>,
+                             on_pick: fn(&mut SleepTimes, u16),
+                             this: &Self,
+                             cx: &mut Cx| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(u(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(div().numeric().text_color(t.muted).text_size(u(12.)).child(fmt_secs(cur))),
+                    )
+                    .child(div().flex().child(this.segmented(
+                        id,
+                        presets,
+                        Some(cur),
+                        move |this, v, _, cx| this.edit_sleep_times(|s| on_pick(s, v), cx),
+                        cx,
+                    )))
+            };
+            self.card(
+                "Wireless sleep timers",
+                Some("Idle & deep sleep timeouts for 2.4 GHz dongle and Bluetooth modes (0 = Never)."),
+                None,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(u(14.))
+                    .child(timer_row(
+                        "sleep-rf-idle",
+                        "2.4 GHz idle sleep",
+                        st.rf_idle,
+                        idle_presets.clone(),
+                        |s, v| s.rf_idle = v,
+                        self,
+                        cx,
+                    ))
+                    .child(timer_row(
+                        "sleep-rf-deep",
+                        "2.4 GHz deep sleep",
+                        st.rf_deep,
+                        deep_presets.clone(),
+                        |s, v| s.rf_deep = v,
+                        self,
+                        cx,
+                    ))
+                    .child(timer_row(
+                        "sleep-bt-idle",
+                        "Bluetooth idle sleep",
+                        st.bt_idle,
+                        idle_presets,
+                        |s, v| s.bt_idle = v,
+                        self,
+                        cx,
+                    ))
+                    .child(timer_row(
+                        "sleep-bt-deep",
+                        "Bluetooth deep sleep",
+                        st.bt_deep,
+                        deep_presets,
+                        |s, v| s.bt_deep = v,
+                        self,
+                        cx,
+                    )),
+            )
+        });
         let device = self.card(
             "Device",
             None,
@@ -2402,6 +2567,7 @@ impl AppView {
                     .flex_col()
                     .gap(u(16.))
                     .child(keyboard)
+                    .children(wireless_sleep)
                     .child(profiles),
             )
             .child(

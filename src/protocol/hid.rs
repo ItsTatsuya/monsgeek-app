@@ -1,8 +1,8 @@
 //! Real keyboards over hidapi: the config collection (feature reports) and the notify collection (travel stream).
 
 use super::{
-    parse_travel_report, parse_vendor_report, Transport, VendorEvent, CONFIG_USAGE, CONFIG_USAGE_PAGE, NOTIFY_USAGE, REPORT_SIZE,
-    VENDOR_ID,
+    is_supported_vid, parse_travel_report, parse_vendor_report, Transport, VendorEvent,
+    CONFIG_USAGE, CONFIG_USAGE_PAGE, NOTIFY_USAGE, REPORT_SIZE,
 };
 use anyhow::{anyhow, Context, Result};
 use hidapi::{HidApi, HidDevice};
@@ -23,22 +23,55 @@ pub fn keyboard_present(api: &mut HidApi) -> bool {
     }
     let found = api
         .device_list()
-        .any(|d| d.vendor_id() == VENDOR_ID && d.usage_page() == CONFIG_USAGE_PAGE && d.usage() == CONFIG_USAGE);
+        .any(|d| is_supported_vid(d.vendor_id()) && d.usage_page() == CONFIG_USAGE_PAGE && d.usage() == CONFIG_USAGE);
     found
 }
 
+/// USB Vendor ID used by Wooting / Wootility-compatible custom firmwares (e.g. fun60pro_cfw).
+pub const WOOTING_VID: u16 = 0x31E3;
+/// Wootility WebHID / raw command collection usage page.
+pub const WOOTING_CMD_USAGE_PAGE: u16 = 0xFF55;
+/// RongYuan / MonsGeek AT32F405 IAP bootloader HID usage page.
+pub const BOOTLOADER_USAGE_PAGE: u16 = 0xFF01;
+/// RongYuan / MonsGeek AT32F405 IAP bootloader USB Product ID.
+pub const BOOTLOADER_PID: u16 = 0x502A;
+
+/// Pick a specific, actionable error message when no MonsGeek config collection is present.
+pub(crate) fn missing_device_message(devices: &[(u16, u16, u16)]) -> String {
+    if let Some(&(vid, pid, _)) = devices.iter().find(|&&(vid, pid, up)| {
+        is_supported_vid(vid) && (pid == BOOTLOADER_PID || up == BOOTLOADER_USAGE_PAGE)
+    }) {
+        return format!(
+            "A MonsGeek/Akko keyboard is in Bootloader mode ({vid:04X}:{pid:04X}). Finish flashing firmware or replug the USB cable."
+        );
+    }
+    if let Some(&(vid, pid, _)) = devices
+        .iter()
+        .find(|&&(vid, _, up)| vid == WOOTING_VID && up == WOOTING_CMD_USAGE_PAGE)
+    {
+        return format!(
+            "Wootility-protocol keyboard detected ({vid:04X}:{pid:04X}). Monsgeek App only supports MonsGeek/Akko firmware (3151/38EE). Configure this firmware in Wootility (https://wootility.io), or flash MonsGeek firmware to use Monsgeek App."
+        );
+    }
+    "No MonsGeek keyboard found. Plug it in with the USB cable and try again.".to_string()
+}
+
 impl HidTransport {
-    /// Open the first MonsGeek/Akko config collection (VID 0x3151, usage page 0xFFFF, usage 2).
+    /// Open the first MonsGeek/Akko config collection (VID 0x3151 / 0x38EE, usage page 0xFFFF, usage 2).
     pub fn open(api: &HidApi) -> Result<Self> {
         let info = api
             .device_list()
             .find(|d| {
-                d.vendor_id() == VENDOR_ID
+                is_supported_vid(d.vendor_id())
                     && d.usage_page() == CONFIG_USAGE_PAGE
                     && d.usage() == CONFIG_USAGE
             })
             .ok_or_else(|| {
-                anyhow!("No MonsGeek keyboard found. Plug it in with the USB cable and try again.")
+                let seen: Vec<(u16, u16, u16)> = api
+                    .device_list()
+                    .map(|d| (d.vendor_id(), d.product_id(), d.usage_page()))
+                    .collect();
+                anyhow!("{}", missing_device_message(&seen))
             })?;
         let product = info
             .product_string()
@@ -108,7 +141,7 @@ impl TravelStream {
         let info = api
             .device_list()
             .find(|d| {
-                d.vendor_id() == VENDOR_ID
+                is_supported_vid(d.vendor_id())
                     && d.usage_page() == CONFIG_USAGE_PAGE
                     && d.usage() == NOTIFY_USAGE
             })
@@ -246,5 +279,19 @@ mod tests {
         drop(stream);
         assert_eq!((first, second), (VendorEvent::Lost, VendorEvent::Lost));
         assert!(rx.try_recv().is_err(), "one report per run of errors");
+    }
+
+    #[test]
+    fn missing_device_message_identifies_bootloader_and_wootility_cfw() {
+        let empty = missing_device_message(&[]);
+        assert!(empty.contains("No MonsGeek keyboard found"), "{empty}");
+
+        let boot = missing_device_message(&[(0x3151, 0x502A, 0xFF01)]);
+        assert!(boot.contains("Bootloader mode"), "{boot}");
+        assert!(boot.contains("3151:502A"), "{boot}");
+
+        let woot = missing_device_message(&[(0x31E3, 0x1221, 0xFF55)]);
+        assert!(woot.contains("Wootility"), "{woot}");
+        assert!(woot.contains("31E3:1221"), "{woot}");
     }
 }

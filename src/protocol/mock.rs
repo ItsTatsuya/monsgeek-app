@@ -1,6 +1,6 @@
 //! An in-memory keyboard that speaks the same feature-report protocol, for demo mode and tests.
 
-use super::{cmd, mag, Transport, MATRIX_KEYS, PAGE_SIZE, REPORT_SIZE};
+use super::{cmd, mag, SleepTimes, Transport, MATRIX_KEYS, PAGE_SIZE, REPORT_SIZE};
 use crate::devices::DeviceDef;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -25,6 +25,8 @@ pub struct MockTransport {
     profiles: Vec<Profile>,
     fn_layers: [Vec<u8>; 2],
     options: [u8; 5],
+    sleep_times: SleepTimes,
+    auto_os: bool,
     debounce: u8,
     report_rate: u8,
     pictures: Vec<Vec<u8>>,
@@ -95,6 +97,13 @@ impl MockTransport {
             profiles,
             fn_layers: [fn_default.clone(), fn_default],
             options: [0, 1, 0, 0, 0],
+            sleep_times: SleepTimes {
+                bt_idle: 120,
+                rf_idle: 120,
+                bt_deep: 1380,
+                rf_deep: 480,
+            },
+            auto_os: false,
             debounce: 0,
             report_rate: 3,
             pictures: vec![vec![0; 384]; 5],
@@ -158,6 +167,22 @@ impl MockTransport {
             cmd::SET_LEDPARAM => self.profiles[p].led.copy_from_slice(&d[1..8]),
             cmd::GET_KBOPTION => r[1..6].copy_from_slice(&self.options),
             cmd::SET_KBOPTION => self.options = [self.options[0], d[2], d[3], d[4], d[5]],
+            cmd::GET_SLEEPTIME => {
+                r[8..10].copy_from_slice(&self.sleep_times.bt_idle.to_le_bytes());
+                r[10..12].copy_from_slice(&self.sleep_times.rf_idle.to_le_bytes());
+                r[12..14].copy_from_slice(&self.sleep_times.bt_deep.to_le_bytes());
+                r[14..16].copy_from_slice(&self.sleep_times.rf_deep.to_le_bytes());
+            }
+            cmd::SET_SLEEPTIME => {
+                self.sleep_times = SleepTimes {
+                    bt_idle: u16::from_le_bytes([d[8], d[9]]),
+                    rf_idle: u16::from_le_bytes([d[10], d[11]]),
+                    bt_deep: u16::from_le_bytes([d[12], d[13]]),
+                    rf_deep: u16::from_le_bytes([d[14], d[15]]),
+                };
+            }
+            cmd::GET_AUTOOSEN => r[1] = self.auto_os as u8,
+            cmd::SET_AUTOOSEN => self.auto_os = d[1] != 0,
             cmd::SET_RESET => {
                 let fresh = Self::reset_from(self);
                 *self = fresh;
